@@ -1,7 +1,7 @@
 // Lambda to edit a patient procedure (only if not confirmed)
 const AWS = require('aws-sdk');
 const docClient = new AWS.DynamoDB.DocumentClient();
-const TABLE = process.env.PATIENT_PROCEDURE_TABLE || `${process.env.stage || 'dev'}PatientProcedureTable`;
+const TABLE = process.env.PATIENT_PROCEDURE_TABLE;
 
 exports.handler = async (event) => {
   try {

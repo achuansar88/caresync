@@ -158,13 +158,13 @@ exports.handler = async (event) => {
       // Check for existing patient with same name and phone
       const scanParams = {
       TableName: PATIENTS_TABLE,
-      FilterExpression: "#name = :name AND #phone = :phone AND patientId <> :currentId",
+      FilterExpression: "#nameLower = :nameLower AND #phone = :phone AND patientId <> :currentId",
       ExpressionAttributeNames: {
-        "#name": "name",
+        "#nameLower": "nameLower",
         "#phone": "phone"
       },
       ExpressionAttributeValues: {
-        ":name": name,
+        ":nameLower": name.toLowerCase(),
         ":phone": phone,
         ":currentId": parseInt(patientId)
       }
@@ -175,6 +175,7 @@ exports.handler = async (event) => {
       }
       updateData.name = name;
       updateData.phone = phone;
+      updateData.nameLower = name.toLowerCase();
     }
     if (place) updateData.place = place;
     if (age) updateData.age = age;

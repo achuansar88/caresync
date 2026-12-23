@@ -1,10 +1,10 @@
 // Lambda to confirm a patient procedure, set status=1, set confirmationDateTime, update stocks
 const AWS = require('aws-sdk');
 const docClient = new AWS.DynamoDB.DocumentClient();
-const TABLE = process.env.PATIENT_PROCEDURE_TABLE || `${process.env.stage || 'dev'}PatientProcedureTable`;
+const TABLE = process.env.PATIENT_PROCEDURE_TABLE;
 const PROCEDURES_TABLE = process.env.PROCEDURES_TABLE || `${process.env.stage || 'dev'}ProceduresTable`;
-const INVOICE_TABLE = process.env.INVOICE_TABLE || `${process.env.stage || 'dev'}InvoiceTable`;
 const { getStockTableName } = require('../utils/db');
+const { addItemsToInvoice } = require('../invoices/billingHelper');
 const { formatDate } = require('../utils');
 
 exports.handler = async (event) => {
@@ -157,94 +157,46 @@ exports.handler = async (event) => {
       }
     }
 
-    // Handle invoice creation/update
+    // Handle invoice creation/update using the shared same-day billing rule
+    let invoiceId = null;
     if (!patientId) {
       console.log('Warning: No patientId found, skipping invoice creation');
     } else {
       const now = formatDate(new Date().toISOString());
-      const invoiceId = `INV-${Date.now()}`;
 
-      // Check for existing unpaid invoice for this patient
-      const existingInvoiceQuery = {
-        TableName: INVOICE_TABLE,
-        IndexName: 'patientId-index',
-        KeyConditionExpression: 'patientId = :pId',
-        FilterExpression: 'paymentStatus = :pStatus',
-        ExpressionAttributeValues: {
-          ':pId': patientId,
-          ':pStatus': 0
+      const buildInvoiceProcedures = (totalAmount, proceduresRecord, patientProcedure) => {
+        if (proceduresRecord) {
+          return [{
+            procedureId: proceduresRecord.procedureId,
+            procedureName: proceduresRecord.procedures,
+            quantity: 1,
+            amount: Number(proceduresRecord.rate || totalAmount)
+          }];
         }
+
+        const procName = typeof patientProcedure === 'string'
+          ? patientProcedure
+          : (patientProcedure || 'Unknown');
+
+        return [{
+          procedureId: (patientProcedure && patientProcedure.procedureId) || '0',
+          procedureName: procName,
+          quantity: 1,
+          amount: Number(totalAmount)
+        }];
       };
-      const existingInvoices = await docClient.query(existingInvoiceQuery).promise();
 
-      function buildInvoiceProcedures(totalAmount, proceduresRecord, patientProcedure) {
-          const invoiceProcedures = [];
+      const invoice = await addItemsToInvoice({
+        patientId,
+        patient: patientObject,
+        sections: {
+          procedures: buildInvoiceProcedures(totalAmount, procedures, procedure),
+        },
+        now,
+      });
 
-          if (proceduresRecord) {
-            invoiceProcedures.push({
-              procedureId: proceduresRecord.procedureId,
-              procedureName: proceduresRecord.procedures,
-              quantity: 1,
-              amount: Number(proceduresRecord.rate || totalAmount)
-            });
-          } else {
-            const procName = typeof patientProcedure === 'string'
-              ? patientProcedure
-              : (patientProcedure || 'Unknown');
-
-            invoiceProcedures.push({
-              procedureId: (patientProcedure && patientProcedure.procedureId) || '0',
-              procedureName: procName,
-              quantity: 1,
-              amount: Number(totalAmount)
-            });
-          }
-
-          return invoiceProcedures;
-        }
-      const invoiceProcedures = buildInvoiceProcedures(totalAmount, procedures, procedure);
-
-      if (existingInvoices.Items && existingInvoices.Items.length > 0) {
-        // Update existing invoice
-        const existingInvoice = existingInvoices.Items[0];
-        const updatedProcedures = [...(existingInvoice.procedures || []), ...invoiceProcedures];
-        const updatedTotal = (existingInvoice.totalAmount || 0) + totalAmount;
-        const updatedBalance = (existingInvoice.balanceAmount || 0) + totalAmount;
-        console.log('Updating invoice:', existingInvoice.invoiceId, 'newTotal:', updatedTotal, 'newBalance:', updatedBalance);
-
-        await docClient.update({
-          TableName: INVOICE_TABLE,
-          Key: { invoiceId: existingInvoice.invoiceId },
-          UpdateExpression: 'SET procedures = :procedures, totalAmount = :totalAmount, balanceAmount = :balanceAmount, lastUpdated = :now',
-          ExpressionAttributeValues: {
-            ':procedures': updatedProcedures,
-            ':totalAmount': updatedTotal,
-            ':balanceAmount': updatedBalance,
-            ':now': now
-          }
-        }).promise();
-      } else {
-        const invoiceItem = {
-          invoiceId,
-          patientId,
-          patient: patientObject,
-          procedures: invoiceProcedures,
-          totalAmount: totalAmount,
-          paidAmount: 0,
-          balanceAmount: totalAmount,
-          onlinePaymentAmount: 0,
-          cashPaymentAmount: 0,
-          cardPaymentAmount: 0,
-          paymentStatus: 0,
-          createdDateTime: now,
-          lastUpdated: now
-        };
-
-        await docClient.put({
-          TableName: INVOICE_TABLE,
-          Item: invoiceItem
-        }).promise();
-      }
+      invoiceId = invoice.invoiceId;
+      console.log('Procedure billed to invoice:', invoice.invoiceId, 'total:', invoice.totalAmount);
     }
 
     return {
@@ -253,6 +205,7 @@ exports.handler = async (event) => {
         message: 'Confirmed',
         confirmationDateTime,
         totalAmount,
+        invoiceId,
         stockUpdates,
         stockWarnings: stockWarnings.length > 0 ? stockWarnings : undefined
       })

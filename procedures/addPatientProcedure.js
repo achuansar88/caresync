@@ -4,7 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const { formatDate } = require('../utils');
 const docClient = new AWS.DynamoDB.DocumentClient();
 
-const TABLE = process.env.PATIENT_PROCEDURE_TABLE || `${process.env.stage || 'dev'}PatientProcedureTable`;
+const TABLE = process.env.PATIENT_PROCEDURE_TABLE;
 
 exports.handler = async (event) => {
   try {

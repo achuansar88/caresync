@@ -1,6 +1,7 @@
 const { dynamodb, putItem, getItem } = require('../utils/db');
 const { success, error } = require('../utils/responses');
 const { calculateTotalAmount, updateStockForMedicines } = require('./invoiceUtils');
+const { syncLabTestsPaymentStatus } = require('./billingHelper');
 const { formatDate } = require('../utils');
 
 const TABLE_INVOICE = process.env.INVOICE_TABLE || `${process.env.stage}InvoiceTable`;
@@ -242,6 +243,9 @@ module.exports.handler = async (event) => {
 
     // Persist updated invoice (overwrite)
     await putItem(TABLE_INVOICE, invoice);
+
+    // Keep linked patient lab test payment statuses in sync with the invoice
+    await syncLabTestsPaymentStatus(invoice);
 
     // Return invoice including any returnedMedicines info
     return success(invoice, 200);

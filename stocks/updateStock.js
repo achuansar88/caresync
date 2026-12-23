@@ -3,6 +3,21 @@ const { success, error } = require('../utils/responses');
 const { validateStock } = require('../utils/validations');
 const { formatDate } = require('../utils');
 
+const TABLE_MEDICINE = process.env.MEDICINE_TABLE;
+
+// Fields that can be edited on a stock batch. Kept in one place so the
+// update expression stays in sync with the fields created by addStock.
+const EDITABLE_STOCK_FIELDS = [
+  'totalStrips', 'countPerStrip', 'mrpPerStrip',
+  'totalBox', 'bottlePerBox', 'mrpPerBottle', 'ratePerBottle',
+  'dropsPerBox', 'mrpPerDrops', 'ratePerDrop',
+  'respulesSheetPerBox', 'respulesItemPerSheet', 'mrpPerRespule', 'ratePerRespule',
+  'totalInjectionsSheet', 'injectionsPerSheet', 'mrpPerInjections', 'ratePerInjection',
+  'tubePerBox', 'mrpPerTube', 'ratePerOintment',
+  'totalSurgicalBox', 'piecesPerBox', 'mrpPerPiece', 'ratePerPiece',
+  'totalFluidBox', 'fluidsPerBox', 'mrpPerFluid', 'ratePerFluid',
+];
+
 module.exports.handler = async (event) => {
   try {
     const stockId = event.pathParameters.stockId;
@@ -86,67 +101,14 @@ module.exports.handler = async (event) => {
       values[':ratePerItem'] = body.ratePerItem;
     }
     
-    // Type-specific fields
-    if (body.totalStrips !== undefined) {
-      updates.push('totalStrips = :totalStrips');
-      values[':totalStrips'] = body.totalStrips;
-    }
-    if (body.countPerStrip !== undefined) {
-      updates.push('countPerStrip = :countPerStrip');
-      values[':countPerStrip'] = body.countPerStrip;
-    }
-    if (body.mrpPerStrip !== undefined) {
-      updates.push('mrpPerStrip = :mrpPerStrip');
-      values[':mrpPerStrip'] = body.mrpPerStrip;
-    }
-    if (body.totalBox !== undefined) {
-      updates.push('totalBox = :totalBox');
-      values[':totalBox'] = body.totalBox;
-    }
-    if (body.bottlePerBox !== undefined) {
-      updates.push('bottlePerBox = :bottlePerBox');
-      values[':bottlePerBox'] = body.bottlePerBox;
-    }
-    if (body.mrpPerBottle !== undefined) {
-      updates.push('mrpPerBottle = :mrpPerBottle');
-      values[':mrpPerBottle'] = body.mrpPerBottle;
-    }
-    if (body.dropsPerBox !== undefined) {
-      updates.push('dropsPerBox = :dropsPerBox');
-      values[':dropsPerBox'] = body.dropsPerBox;
-    }
-    if (body.mrpPerDrops !== undefined) {
-      updates.push('mrpPerDrops = :mrpPerDrops');
-      values[':mrpPerDrops'] = body.mrpPerDrops;
-    }
-    if (body.respulesPerBox !== undefined) {
-      updates.push('respulesPerBox = :respulesPerBox');
-      values[':respulesPerBox'] = body.respulesPerBox;
-    }
-    if (body.mrpPerRespule !== undefined) {
-      updates.push('mrpPerRespule = :mrpPerRespule');
-      values[':mrpPerRespule'] = body.mrpPerRespule;
-    }
-    if (body.totalInjectionsSheet !== undefined) {
-      updates.push('totalInjectionsSheet = :totalInjectionsSheet');
-      values[':totalInjectionsSheet'] = body.totalInjectionsSheet;
-    }
-    if (body.injectionsPerSheet !== undefined) {
-      updates.push('injectionsPerSheet = :injectionsPerSheet');
-      values[':injectionsPerSheet'] = body.injectionsPerSheet;
-    }
-    if (body.mrpPerInjections !== undefined) {
-      updates.push('mrpPerInjections = :mrpPerInjections');
-      values[':mrpPerInjections'] = body.mrpPerInjections;
-    }
-    if (body.ointmentPerBox !== undefined) {
-      updates.push('ointmentPerBox = :ointmentPerBox');
-      values[':ointmentPerBox'] = body.ointmentPerBox;
-    }
-    if (body.mrpPerTube !== undefined) {
-      updates.push('mrpPerTube = :mrpPerTube');
-      values[':mrpPerTube'] = body.mrpPerTube;
-    }
+    // Type-specific fields (MRP/rate per unit for each medicine type)
+    EDITABLE_STOCK_FIELDS.forEach((field) => {
+      if (body[field] !== undefined) {
+        const valueKey = `:${field}`;
+        updates.push(`${field} = ${valueKey}`);
+        values[valueKey] = body[field];
+      }
+    });
     
     // Always update lastUpdatedDate
     updates.push('lastUpdatedDate = :updated');
@@ -166,25 +128,32 @@ module.exports.handler = async (event) => {
       ReturnValues: 'ALL_NEW'
     }).promise();
     
-// Update medicine balance quantity if total quantity changed and medicineId is provided
-    if (body.totalQuantity !== undefined && body.medicineId && existingStock.Item.totalQuantity !== body.totalQuantity) {
-      const quantityDiff = body.totalQuantity - existingStock.Item.totalQuantity;
-      const medicine = await dynamodb.get({
-        TableName: 'TABLE_MEDICINE',
-        Key: { medicineId: body.medicineId }
-      }).promise();
-      
-      if (medicine.Item) {
-        const newBalance = (medicine.Item.balanceQuantity || 0) + quantityDiff;
-        await dynamodb.update({
-          TableName: 'TABLE_MEDICINE',
-          Key: { medicineId: body.medicineId },
-          UpdateExpression: 'SET balanceQuantity = :balance, lastUpdatedDateTime = :updated',
-          ExpressionAttributeValues: {
-            ':balance': newBalance,
-            ':updated': formatDate(new Date().toISOString())
-          }
+    // Keep the medicine-level balance in sync when a stock batch balance changes.
+    // Medicine balance represents the sum of balanceQuantity across stock batches
+    // (see addStock.js and invoiceUtils.js), so use the balance delta, not totalQuantity.
+    if (body.balanceQuantity !== undefined && body.medicineId) {
+      const previousStockBalance = Number(existingStock.Item.balanceQuantity || 0);
+      const newStockBalance = Number(body.balanceQuantity);
+      const balanceDiff = newStockBalance - previousStockBalance;
+
+      if (balanceDiff !== 0 && TABLE_MEDICINE) {
+        const medicine = await dynamodb.get({
+          TableName: TABLE_MEDICINE,
+          Key: { medicineId: body.medicineId }
         }).promise();
+
+        if (medicine.Item) {
+          const newMedicineBalance = Math.max(0, Number(medicine.Item.balanceQuantity || 0) + balanceDiff);
+          await dynamodb.update({
+            TableName: TABLE_MEDICINE,
+            Key: { medicineId: body.medicineId },
+            UpdateExpression: 'SET balanceQuantity = :balance, lastUpdatedDateTime = :updated',
+            ExpressionAttributeValues: {
+              ':balance': newMedicineBalance,
+              ':updated': formatDate(new Date().toISOString())
+            }
+          }).promise();
+        }
       }
     }
     

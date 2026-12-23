@@ -15,6 +15,11 @@ const calculateTotalAmount = (invoice) => {
   if (invoice.procedures && invoice.procedures.length > 0) {
     total += invoice.procedures.reduce((sum, procedure) => sum + Math.floor(procedure.amount || 0), 0);
   }
+
+  // Calculate lab tests total (confirmed lab tests are billed on the main invoice)
+  if (invoice.labTests && invoice.labTests.length > 0) {
+    total += invoice.labTests.reduce((sum, test) => sum + Math.floor(test.amount || 0), 0);
+  }
    
   // Calculate miscellaneous total
   if (invoice.miscellaneous && invoice.miscellaneous.length > 0) {

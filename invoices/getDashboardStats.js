@@ -1,5 +1,6 @@
 const { dynamodb } = require('../utils/db');
 const { success, error } = require('../utils/responses');
+const { buildDashboardRevenue } = require('./revenueUtils');
 
 const TABLE_INVOICE = process.env.INVOICE_TABLE || `${process.env.stage}InvoiceTable`;
 const TABLE_PATIENTS = process.env.PATIENTS_TABLE || `${process.env.stage}Patients`;
@@ -131,7 +132,14 @@ module.exports.handler = async () => {
     const [invoices, patients, labTests] = await Promise.all([
       scanAllItems({
         TableName: TABLE_INVOICE,
-        ProjectionExpression: 'invoiceId, patientId, totalAmount, paidAmount, cashPaymentAmount, onlinePaymentAmount, cardPaymentAmount, createdDateTime'
+        ProjectionExpression: '#invoiceId, patientId, totalAmount, paidAmount, cashPaymentAmount, onlinePaymentAmount, cardPaymentAmount, createdDateTime, #medicines, #procedures, #labTests, #miscellaneous, doctorFee, discount, balanceAmount',
+        ExpressionAttributeNames: {
+          '#invoiceId': 'invoiceId',
+          '#medicines': 'medicines',
+          '#procedures': 'procedures',
+          '#labTests': 'labTests',
+          '#miscellaneous': 'miscellaneous',
+        }
       }),
       scanAllItems({
         TableName: TABLE_PATIENTS,
@@ -139,7 +147,7 @@ module.exports.handler = async () => {
       }),
       scanAllItems({
         TableName: TABLE_PATIENT_LABTESTS,
-        ProjectionExpression: 'patientLabTestsId, patientId, totalAmount, paidRate, #dt, tests',
+        ProjectionExpression: 'patientLabTestsId, patientId, totalAmount, paidRate, #dt, tests, invoiceId',
         ExpressionAttributeNames: {
           '#dt': 'dateTime'
         }
@@ -245,12 +253,22 @@ module.exports.handler = async () => {
       delete labStats[period]._patientIds;
     }
 
+    // Category breakdown, previous-period comparisons and trend buckets. These
+    // are additive fields so existing dashboard consumers keep working.
+    const revenueAnalytics = buildDashboardRevenue({ invoices, labTests });
+    ['daily', 'weekly', 'monthly'].forEach((period) => {
+      Object.assign(stats[period], revenueAnalytics.periods[period]);
+    });
+
     return success({
       timezone: TIMEZONE,
       generatedAt: new Date().toISOString(),
       daily: stats.daily,
       weekly: stats.weekly,
       monthly: stats.monthly,
+      previousWeek: revenueAnalytics.previousWeek,
+      previousMonth: revenueAnalytics.previousMonth,
+      trend: revenueAnalytics.trend,
       lab: {
         daily: labStats.daily,
         weekly: labStats.weekly,

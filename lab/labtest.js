@@ -3,6 +3,12 @@ const { v4: uuidv4 } = require("uuid");
 const AWS = require("aws-sdk");
 const dynamo = new AWS.DynamoDB.DocumentClient();
 const { sendResponse, formatDate } = require('../utils');
+const { addItemsToInvoice } = require('../invoices/billingHelper');
+
+const toNumber = (value) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
 
 const LABTESTS_TABLE = process.env.LABTESTS_TABLE;
 const PATIENT_LABTESTS_TABLE = process.env.PATIENT_LABTESTS_TABLE;
@@ -228,8 +234,11 @@ module.exports.assignLabTestToPatient = async (event) => {
 };
 
 module.exports.confirmPatientLabTests = async (event) => {
+  const { patientLabTestsId, discount = 0, paidRate = 0 } = JSON.parse(event.body || '{}');
+  if (!patientLabTestsId) {
+    return sendResponse(400, { message: 'patientLabTestsId is required' });
+  }
 
-  const { patientLabTestsId, discount, paidRate } = JSON.parse(event.body);
   const querParams = {
     TableName: PATIENT_LABTESTS_TABLE,
     KeyConditionExpression: "patientLabTestsId = :patientLabTestsId",
@@ -239,7 +248,19 @@ module.exports.confirmPatientLabTests = async (event) => {
   };
   
   const resultLabTest = await dynamo.query(querParams).promise();
-  let labTests = resultLabTest.Items[0].tests;
+  if (!resultLabTest?.Items || resultLabTest.Items.length === 0) {
+    return sendResponse(404, { message: "Patient lab test record not found" });
+  }
+
+  const labRecord = resultLabTest.Items[0];
+  const parsedDiscount = Math.max(0, Math.floor(toNumber(discount)));
+  const parsedPaidRate = Math.max(0, Math.floor(toNumber(paidRate)));
+
+  if (labRecord.paymentStatus == 'partiallypaid' && parsedDiscount != 0) {
+    return sendResponse(400, { message: `Discount can't  be added for this test.`, error: "Discount can't  added for this test." });
+  }
+
+  const labTests = labRecord.tests || [];
   const requestItems = {
     RequestItems: {
       [LABTESTS_TABLE]: {
@@ -247,34 +268,84 @@ module.exports.confirmPatientLabTests = async (event) => {
       }
     }
   };
-  if(resultLabTest?.Items[0].paymentStatus == 'partiallypaid'  && discount != 0) {
-    return sendResponse(400, { message: `Discount can't  be added for this test.`, error: "Discount can't  added for this test."  }); 
-  }
-  const totalAmount = resultLabTest.Items[0].totalAmount;
-  const paidAmount = paidRate + resultLabTest.Items[0].paidRate;
-  const discountAmount = resultLabTest.Items[0].discount !== undefined  && resultLabTest.Items[0].discount !== 0 ? resultLabTest.Items[0].discount : discount;
-  const balanceAmount = (totalAmount - (discountAmount + paidAmount));
-  const resultLabTestStatus = resultLabTest?.Items[0].status;
 
-  console.log(`${totalAmount} : ${paidAmount} : ${discountAmount}: ${balanceAmount}`)
-  // if(paidARateCalculated === paidRate) {
-    const labTestResult = await dynamo.batchGet(requestItems).promise();
+  const totalAmount = Math.floor(toNumber(labRecord.totalAmount));
+  const existingPaidRate = Math.floor(toNumber(labRecord.paidRate));
+  const paidAmount = parsedPaidRate + existingPaidRate;
+  const discountAmount = labRecord.discount !== undefined && Number(labRecord.discount) !== 0
+    ? Math.floor(toNumber(labRecord.discount))
+    : parsedDiscount;
+  const balanceAmount = Math.max(0, totalAmount - (discountAmount + paidAmount));
+  const resultLabTestStatus = labRecord.status;
+  const alreadyBilled = !!labRecord.invoiceId;
+
+  console.log(`${totalAmount} : ${paidAmount} : ${discountAmount}: ${balanceAmount}`);
+  const labTestResult = await dynamo.batchGet(requestItems).promise();
 
   if (labTestResult?.Responses[LABTESTS_TABLE] && labTestResult?.Responses[LABTESTS_TABLE].length > 0) {
     const selectedLatbTests = labTestResult.Responses[LABTESTS_TABLE];
+    const now = formatDate(new Date().toISOString());
+
+    // Confirmed lab tests are billed on the same invoice as procedures/medicines.
+    // The line items (and discount) are only added once; later partial payments
+    // update the same invoice with the extra paid amount.
+    let invoice = null;
+    if (alreadyBilled && labRecord.paymentStatus === 'completed') {
+      invoice = { invoiceId: labRecord.invoiceId };
+    } else {
+      const invoiceLabTests = selectedLatbTests.map((test) => ({
+        labTestsId: test.labTestsId,
+        testName: test.testName,
+        patientLabTestsId,
+        quantity: 1,
+        amount: Number(test.rate || 0),
+      }));
+
+      let patientObject = null;
+      if (labRecord.patientId) {
+        const numericPatientId = Number(labRecord.patientId);
+        const patientResult = await dynamo.get({
+          TableName: PATIENTS_TABLE,
+          Key: { patientId: Number.isNaN(numericPatientId) ? labRecord.patientId : numericPatientId }
+        }).promise();
+        const p = patientResult?.Item;
+        if (p) {
+          patientObject = {
+            patientId: p.patientId || labRecord.patientId,
+            patientName: p.name || p.fullName || '',
+            age: p.age ?? null,
+            phoneNumber: p.phoneNumber || p.mobile || p.phone || '',
+            gender: p.gender || ''
+          };
+        }
+      }
+
+      invoice = await addItemsToInvoice({
+        patientId: String(labRecord.patientId),
+        patient: patientObject,
+        invoiceId: alreadyBilled ? labRecord.invoiceId : undefined,
+        sections: alreadyBilled ? {} : { labTests: invoiceLabTests },
+        discount: alreadyBilled ? 0 : discountAmount,
+        paidAmount: parsedPaidRate,
+        paymentMethod: 'cash',
+        now,
+      });
+    }
+
     const updateStatus = await dynamo.update({
       TableName: PATIENT_LABTESTS_TABLE,
       Key: { patientLabTestsId },
-      UpdateExpression: "set paymentStatus = :paymentStatus, #status = :s, discount = :d, paidRate = :pr, balanceAmount = :ba",
+      UpdateExpression: "set paymentStatus = :paymentStatus, #status = :s, discount = :d, paidRate = :pr, balanceAmount = :ba, invoiceId = :invoiceId",
       ExpressionAttributeNames: {
         "#status": "status"
       },
       ExpressionAttributeValues: {
-        ":paymentStatus": balanceAmount ==0? 'completed': paidAmount==0? 'pending': "partiallypaid",
-        ":s": resultLabTestStatus == 'pending'? 'ready': resultLabTestStatus,
+        ":paymentStatus": balanceAmount == 0 ? 'completed' : paidAmount == 0 ? 'pending' : "partiallypaid",
+        ":s": resultLabTestStatus == 'pending' ? 'ready' : resultLabTestStatus,
         ":d": discountAmount,
         ":pr": paidAmount,
-        ":ba": balanceAmount
+        ":ba": balanceAmount,
+        ":invoiceId": invoice.invoiceId,
       },
       ReturnValues: "ALL_NEW"
     }).promise();
@@ -297,7 +368,7 @@ module.exports.confirmPatientLabTests = async (event) => {
 
         const labResult = selectedLatbTests.map(test => ({
           testName: test.testName,
-          resultParams: test.resultParams.map(param => ({
+          resultParams: (test.resultParams || []).map(param => ({
             ...param,
             value: "",
             updateddateTime: ""
@@ -306,7 +377,7 @@ module.exports.confirmPatientLabTests = async (event) => {
         const labResultItem = {
           labTestResultsId,
           patientLabTestsId,
-          dateTime: formatDate(new Date().toISOString()),
+          dateTime: now,
           labResult,
           status: "pending",
         };
@@ -314,9 +385,9 @@ module.exports.confirmPatientLabTests = async (event) => {
           TableName: LABTEST_RESULTS_TABLE,
           Item: labResultItem,
         }).promise();
-        return sendResponse(200, { message: "Payment status updated", data: labResultItem.status  });
+        return sendResponse(200, { message: "Payment status updated", data: labResultItem.status, invoiceId: invoice.invoiceId });
       } else {
-        return sendResponse(200, { message: "Payment status updated", data: "Payment status updated"  });
+        return sendResponse(200, { message: "Payment status updated", data: "Payment status updated", invoiceId: invoice.invoiceId });
       }
       
     } else {
@@ -326,7 +397,6 @@ module.exports.confirmPatientLabTests = async (event) => {
   } else {
     return sendResponse(400, { message: "Sorry mimatch in payment", error: "Mimatch in payment" });
   }
-  // }
 }
 
 const getStatus = (resultParams) => {
@@ -754,7 +824,59 @@ module.exports.updatePatientLabTests = async (event) => {
 
     const updatedRecord = await dynamo.update(updateParams).promise();
 
-    // If tests are already confirmed (status not pending), update lab results table
+    // If tests are already confirmed (status not pending) or billed, bill the newly
+    // added tests onto today's open invoice (or create a new invoice for today)
+    // and update the lab results record.
+    let linkedInvoiceId = patientLabTest.invoiceId;
+    if (patientLabTest.status !== 'pending' || patientLabTest.invoiceId) {
+      const now = formatDate(new Date().toISOString());
+      const newInvoiceLabTests = testsToAdd.map((test) => ({
+        labTestsId: test.labTestsId,
+        testName: test.testName,
+        patientLabTestsId,
+        quantity: 1,
+        amount: Number(test.rate || 0),
+      }));
+
+      let patientObject = null;
+      if (patientLabTest.patientId) {
+        const numericPatientId = Number(patientLabTest.patientId);
+        const patientResult = await dynamo.get({
+          TableName: PATIENTS_TABLE,
+          Key: { patientId: Number.isNaN(numericPatientId) ? patientLabTest.patientId : numericPatientId }
+        }).promise();
+        const p = patientResult?.Item;
+        if (p) {
+          patientObject = {
+            patientId: p.patientId || patientLabTest.patientId,
+            patientName: p.name || p.fullName || '',
+            age: p.age ?? null,
+            phoneNumber: p.phoneNumber || p.mobile || p.phone || '',
+            gender: p.gender || ''
+          };
+        }
+      }
+
+      const invoice = await addItemsToInvoice({
+        patientId: String(patientLabTest.patientId),
+        patient: patientObject,
+        sections: { labTests: newInvoiceLabTests },
+        now,
+      });
+
+      linkedInvoiceId = linkedInvoiceId || invoice.invoiceId;
+      if (!patientLabTest.invoiceId && linkedInvoiceId) {
+        await dynamo.update({
+          TableName: PATIENT_LABTESTS_TABLE,
+          Key: { patientLabTestsId },
+          UpdateExpression: "SET invoiceId = :invoiceId",
+          ExpressionAttributeValues: {
+            ":invoiceId": linkedInvoiceId,
+          },
+        }).promise();
+      }
+    }
+
     if (patientLabTest.status !== 'pending') {
       // Get existing lab results
       const existingResults = await dynamo.query({
@@ -770,7 +892,7 @@ module.exports.updatePatientLabTests = async (event) => {
         const labResultRecord = existingResults.Items[0];
         const newLabResults = testsToAdd.map(test => ({
           testName: test.testName,
-          resultParams: test.resultParams.map(param => ({
+          resultParams: (test.resultParams || []).map(param => ({
             ...param,
             value: "",
             updateddateTime: ""
@@ -793,7 +915,8 @@ module.exports.updatePatientLabTests = async (event) => {
 
     return sendResponse(200, { 
       message: "Tests updated successfully", 
-      data: updatedRecord.Attributes 
+      data: { ...updatedRecord.Attributes, invoiceId: linkedInvoiceId },
+      invoiceId: linkedInvoiceId,
     });
 
   } catch (error) {

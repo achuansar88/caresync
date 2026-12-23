@@ -1,80 +1,115 @@
 const { dynamodb } = require('../utils/db');
 const { success, error } = require('../utils/responses');
+const {
+  TIMEZONE,
+  getIstRange,
+  parseIstDateInput,
+  buildPeriodReport,
+} = require('./revenueUtils');
 
 const TABLE_INVOICE = process.env.INVOICE_TABLE || `${process.env.stage}InvoiceTable`;
+const TABLE_PATIENT_LABTESTS = process.env.PATIENT_LABTESTS_TABLE || `${process.env.stage}PatientLabTests`;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const scanAll = async (params) => {
+  const items = [];
+  let lastEvaluatedKey;
+
+  do {
+    const result = await dynamodb.scan({
+      ...params,
+      ExclusiveStartKey: lastEvaluatedKey,
+    }).promise();
+
+    if (Array.isArray(result.Items)) items.push(...result.Items);
+    lastEvaluatedKey = result.LastEvaluatedKey;
+  } while (lastEvaluatedKey);
+
+  return items;
+};
+
+const PRESET_RANGES = {
+  today: ['day', 0],
+  yesterday: ['day', -1],
+  week: ['week', 0],
+  lastweek: ['week', -1],
+  month: ['month', 0],
+  lastmonth: ['month', -1],
+};
+
+const resolveRange = (query, now) => {
+  if (query.startDate && query.endDate) {
+    const start = parseIstDateInput(query.startDate);
+    const endDay = parseIstDateInput(query.endDate);
+    if (!start || !endDay || endDay < start) {
+      throw new Error('Invalid startDate/endDate. Use YYYY-MM-DD with endDate on or after startDate.');
+    }
+    return { start, end: new Date(endDay.getTime() + DAY_MS) };
+  }
+
+  const preset = PRESET_RANGES[String(query.period || 'month').toLowerCase().replace(/[\s_-]/g, '')];
+  if (!preset) {
+    throw new Error('Provide startDate and endDate, or a supported period (today, yesterday, week, lastWeek, month, lastMonth).');
+  }
+  return getIstRange(preset[0], preset[1], now);
+};
 
 module.exports.handler = async (event) => {
   try {
-    const { period, startDate, endDate } = event.queryStringParameters || {};
-    
-    if (!startDate || !endDate) {
-      throw new Error('startDate and endDate are required');
-    }
+    const query = event.queryStringParameters || {};
+    const now = new Date();
+    const range = resolveRange(query, now);
+    const groupBy = ['day', 'week', 'month'].includes(String(query.groupBy || '').toLowerCase())
+      ? String(query.groupBy).toLowerCase()
+      : 'day';
 
-    // Query invoices within date range
-    const queryParams = {
-      TableName: TABLE_INVOICE,
-      IndexName: 'createdDateTime-index',
-      KeyConditionExpression: 'createdDateTime BETWEEN :startDate AND :endDate',
-      ExpressionAttributeValues: {
-        ':startDate': startDate,
-        ':endDate': endDate
-      }
-    };
+    const [invoices, labTests] = await Promise.all([
+      scanAll({
+        TableName: TABLE_INVOICE,
+        ProjectionExpression: '#invoiceId, patientId, totalAmount, paidAmount, cashPaymentAmount, onlinePaymentAmount, cardPaymentAmount, createdDateTime, #medicines, #procedures, #labTests, #miscellaneous, doctorFee, discount, balanceAmount',
+        ExpressionAttributeNames: {
+          '#invoiceId': 'invoiceId',
+          '#medicines': 'medicines',
+          '#procedures': 'procedures',
+          '#labTests': 'labTests',
+          '#miscellaneous': 'miscellaneous',
+        },
+      }),
+      scanAll({
+        TableName: TABLE_PATIENT_LABTESTS,
+        ProjectionExpression: 'patientLabTestsId, patientId, totalAmount, paidRate, #dt, invoiceId',
+        ExpressionAttributeNames: { '#dt': 'dateTime' },
+      }),
+    ]);
 
-    const result = await dynamodb.query(queryParams).promise();
-    const invoices = result.Items;
+    const report = buildPeriodReport({ invoices, labTests, range, groupBy, now });
+    const { summary } = report;
 
-    // Calculate revenue metrics
-    const revenue = {
-      totalRevenue: 0,
-      medicineRevenue: 0,
-      procedureRevenue: 0,
-      miscellaneousRevenue: 0,
-      doctorFeeTotal: 0,
-      balanceTotal: 0,
-      paidTotal: 0,
-      discountTotal: 0,
+    return success({
+      timezone: TIMEZONE,
+      generatedAt: now.toISOString(),
+      dateRange: report.dateRange,
+      groupBy: report.groupBy,
+      summary,
+      series: report.series,
       byPaymentMethod: {
-        cash: 0,
-        card: 0,
-        online: 0
-      }
-    };
-
-    invoices.forEach(invoice => {
-      // Medicine revenue
-      if (invoice.medicinesArray) {
-        revenue.medicineRevenue += invoice.medicinesArray.reduce((sum, med) => sum + med.amount, 0);
-      }
-
-      // Procedure revenue
-      if (invoice.procedureArray) {
-        revenue.procedureRevenue += invoice.procedureArray.reduce((sum, proc) => sum + proc.amount, 0);
-      }
-
-      // Miscellaneous revenue
-      if (invoice.miscellaneous) {
-        revenue.miscellaneousRevenue += invoice.miscellaneous.reduce((sum, misc) => sum + misc.amount, 0);
-      }
-
-      // Doctor fee
-      revenue.doctorFeeTotal += invoice.doctorFee || 0;
-
-      // Totals
-      revenue.totalRevenue += invoice.totalAmount || 0;
-      revenue.balanceTotal += invoice.balanceAmount || 0;
-      revenue.paidTotal += invoice.paidAmount || 0;
-      revenue.discountTotal += invoice.discount || 0;
-
-      // Payment methods
-      revenue.byPaymentMethod.cash += invoice.cashPaymentAmount || 0;
-      revenue.byPaymentMethod.card += invoice.cardPaymentAmount || 0;
-      revenue.byPaymentMethod.online += invoice.onlinePaymentAmount || 0;
+        cash: summary.cashRevenue,
+        online: summary.onlineRevenue,
+        card: summary.cardRevenue,
+      },
+      // Flat fields kept for compatibility with the original revenue endpoint.
+      totalRevenue: summary.totalRevenue,
+      medicineRevenue: summary.medicineRevenue,
+      procedureRevenue: summary.procedureRevenue,
+      labRevenue: summary.labRevenue,
+      miscellaneousRevenue: summary.otherRevenue,
+      paidTotal: summary.paidRevenue,
+      balanceTotal: summary.balanceAmount,
+      discountTotal: 0,
+      invoiceCount: summary.invoiceCount,
     });
-
-    return success(revenue);
   } catch (err) {
-    return error(err);
+    console.error('Error in getInvoicerevenue:', err);
+    return error(err, 400);
   }
 };

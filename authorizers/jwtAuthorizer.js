@@ -15,7 +15,7 @@ const routeRoleAccess = {
   '/prescriptions': ['admin', 'doctors'],
   '/prescriptions/{prescriptionId}': ['admin', 'doctors'],
   '/deleteReviewObservation': ['admin', 'doctors'],
-  '/dashboard': ['admin', 'doctors', 'staff'],
+  '/dashboard': ['admin', 'doctors'],
   // Add more paths and their allowed roles here
 };
 

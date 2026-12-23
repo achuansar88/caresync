@@ -23,12 +23,34 @@ module.exports.handler = async (event) => {
           },
         };
         const response = await cognito.initiateAuth(params).promise();
+
+        if (!response.AuthenticationResult || !response.AuthenticationResult.IdToken) {
+            const challenge = response.ChallengeName || 'Authentication challenge';
+            return sendResponse(400, { message: `Login requires additional step: ${challenge}` });
+        }
+
         const user = await decodeAndVerifyIdToken(response.AuthenticationResult.IdToken);
-        return sendResponse(200, { message: 'Success', token: response.AuthenticationResult.IdToken, role: user['cognito:groups'][0], name: user.name });
+        const groups = user['cognito:groups'];
+        const role = Array.isArray(groups) && groups.length > 0 ? groups[0] : undefined;
+        if (!role) {
+            return sendResponse(400, { message: 'User is not assigned to a role group' });
+        }
+
+        return sendResponse(200, { message: 'Success', token: response.AuthenticationResult.IdToken, role, name: user.name });
 
     }
     catch (error) {
-        const message = error.message ? error.message : 'Internal server error'
-        return sendResponse(message == 'Incorrect username or password.'? 400: 500, { message });
+        const message = error.message ? error.message : 'Internal server error';
+        const clientErrorNames = new Set([
+            'NotAuthorizedException',
+            'UserNotFoundException',
+            'UserNotConfirmedException',
+            'InvalidParameterException',
+            'InvalidPasswordException',
+            'PasswordResetRequiredException',
+            'UserLambdaValidationException',
+        ]);
+        const isClientError = clientErrorNames.has(error.name) || error?.$metadata?.httpStatusCode === 400;
+        return sendResponse(isClientError ? 400 : 500, { message });
     }
 }

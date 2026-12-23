@@ -1,6 +1,7 @@
 const { dynamodb } = require('../utils/db');
 const { success, error } = require('../utils/responses');
 const { validateInvoiceForOperation } = require('./invoiceUtils');
+const { syncLabTestsPaymentStatus } = require('./billingHelper');
 const { formatDate } = require('../utils');
 
 const TABLE_INVOICE = process.env.INVOICE_TABLE || `${process.env.stage}InvoiceTable`;
@@ -90,6 +91,9 @@ module.exports.handler = async (event) => {
       ExpressionAttributeValues: expressionAttributeValues,
       ReturnValues: 'ALL_NEW'
     }).promise();
+
+    // Keep linked patient lab test payment statuses in sync with the invoice
+    await syncLabTestsPaymentStatus(result.Attributes);
 
     return success(result.Attributes);
   } catch (err) {
