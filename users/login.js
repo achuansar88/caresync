@@ -36,7 +36,20 @@ module.exports.handler = async (event) => {
             return sendResponse(400, { message: 'User is not assigned to a role group' });
         }
 
-        return sendResponse(200, { message: 'Success', token: response.AuthenticationResult.IdToken, role, name: user.name });
+        // Resolve internal userId (UsersTable) for convenience
+        let userId = user.sub || '';
+        try {
+          const db = new AWS.DynamoDB.DocumentClient();
+          const byName = await db.query({
+            TableName: process.env.USERS_TABLE,
+            IndexName: 'username-index',
+            KeyConditionExpression: 'username = :u',
+            ExpressionAttributeValues: { ':u': username },
+          }).promise();
+          if (byName.Items && byName.Items[0]) userId = byName.Items[0].userId;
+        } catch (e) { console.warn('userId lookup failed', e.message); }
+
+        return sendResponse(200, { message: 'Success', token: response.AuthenticationResult.IdToken, role, name: user.name, userId, username });
 
     }
     catch (error) {

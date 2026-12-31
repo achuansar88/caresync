@@ -134,7 +134,7 @@ exports.handler = async (event) => {
   const message = "Patient vitals updated successfully"
   try {
     const { patientId, vitals, review, observation, name, phone, place, age, gender } = JSON.parse(event.body);
-    const updateData = { ...vitals };
+    const updateData = { ...vitals, lastUpdatedBy: actor, lastUpdatedByRole: actorRole };
 
     const existingPatient = await getPatientById(parseInt(patientId));
 
@@ -148,11 +148,11 @@ exports.handler = async (event) => {
     }
     if (review) {
       const reviewId = uuidv4();
-      updateData['review'] = [{ reviewId, ...review }];
+      updateData['review'] = [{ reviewId, createdBy: actor, createdByRole: actorRole, ...review }];
     }  
     if (observation) {
       const observationId = uuidv4();
-      updateData['observation'] = [ { observationId, ...observation } ];
+      updateData['observation'] = [ { observationId, createdBy: actor, createdByRole: actorRole, ...observation } ];
     }
     if (name && phone) {
       // Check for existing patient with same name and phone

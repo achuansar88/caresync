@@ -10,6 +10,37 @@ const toNumber = (value) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+// LabTests table has a single HASH key (labTestsId). Passing `testName` in the
+// key raises ValidationException: The provided key element does not match the schema.
+const normalizeKeys = (tests) =>
+  (Array.isArray(tests) ? tests : [])
+    .map((test) => (typeof test === 'string' ? test : test?.labTestsId))
+    .filter((id) => typeof id === 'string' && id.trim() !== '')
+    .map((labTestsId) => ({ labTestsId: labTestsId.trim() }));
+
+const fetchLabTestsByIds = async (keys) => {
+  const uniqueKeys = [];
+  const seen = new Set();
+  for (const key of normalizeKeys(keys)) {
+    if (!seen.has(key.labTestsId)) {
+      seen.add(key.labTestsId);
+      uniqueKeys.push(key);
+    }
+  }
+  if (uniqueKeys.length === 0) return [];
+
+  const requestItems = {
+    RequestItems: {
+      [LABTESTS_TABLE]: {
+        Keys: uniqueKeys,
+      },
+    },
+  };
+
+  const result = await dynamo.batchGet(requestItems).promise();
+  return result?.Responses?.[LABTESTS_TABLE] || [];
+};
+
 const LABTESTS_TABLE = process.env.LABTESTS_TABLE;
 const PATIENT_LABTESTS_TABLE = process.env.PATIENT_LABTESTS_TABLE;
 const LABTEST_RESULTS_TABLE = process.env.LABTEST_RESULTS_TABLE;
@@ -102,7 +133,7 @@ module.exports.updateLabTest = async (event) => {
     
     await dynamo.update({
       TableName: LABTESTS_TABLE,
-      Key: { labTestsId, testName: item.testName },
+      Key: { labTestsId },
       UpdateExpression: "set resultParams = :resultParams, rate = :rate, isOutside = :isOutside, isDelete = :isDelete",
       ExpressionAttributeValues: {
         ":resultParams": body.resultParams,
@@ -121,17 +152,10 @@ module.exports.updateLabTest = async (event) => {
 
 module.exports.deleteLabTest = async (event) => {
   const labTestsId = event.pathParameters.labTestsId;
-  const queryParams = event.queryStringParameters || {};
-  const testName = queryParams.testName || '';
-  
   try {
-    if (!testName) {
-      return sendResponse(400, { message: "testName is required" });
-    }
-    
     await dynamo.update({
       TableName: LABTESTS_TABLE,
-      Key: { labTestsId, testName },
+      Key: { labTestsId },
       UpdateExpression: "set isDelete = :isDelete",
       ExpressionAttributeValues: {
         ":isDelete": 1,
@@ -176,44 +200,42 @@ module.exports.deletePatientLabTest = async (event) => {
 };
 
 module.exports.assignLabTestToPatient = async (event) => {
-  const { patientId, tests } = JSON.parse(event.body);
+  try {
+    const { patientId, tests } = JSON.parse(event.body);
 
-  const labtests = tests || []; // This should be an array like ['1', '2', '3']
+    const labtests = tests || [];
 
-  if (!Array.isArray(labtests) || labtests.length === 0) {
-    return {
-      statusCode: 400,
-      body: JSON.stringify({ message: 'Tests are required' }),
-    };
-  }
-
-  const requestItems = {
-    RequestItems: {
-      [LABTESTS_TABLE]: {
-        Keys: labtests.map((test) => ({ labTestsId: test.labTestsId, testName: test.testName }))
-      }
+    if (patientId === undefined || patientId === null || patientId === '') {
+      return sendResponse(400, { message: 'patientId is required' });
     }
-  };
+    if (!Array.isArray(labtests) || labtests.length === 0) {
+      return sendResponse(400, { message: 'Tests are required' });
+    }
+    if (normalizeKeys(labtests).length !== labtests.length) {
+      return sendResponse(400, { message: 'Every test must include a valid labTestsId' });
+    }
 
-  const labTestResult = await dynamo.batchGet(requestItems).promise();
-  if (labTestResult?.Responses[LABTESTS_TABLE] && labTestResult?.Responses[LABTESTS_TABLE].length > 0) {
-    const selectedLatbTests = labTestResult.Responses[LABTESTS_TABLE];
+    const selectedLatbTests = await fetchLabTestsByIds(labtests);
+    if (selectedLatbTests.length === 0) {
+      return sendResponse(400, { message: "Tests Assigning failed", error: "No tests found" });
+    }
 
     const patientLabTestsId = uuidv4();
 
     const mergedTests = tests.map(test => {
-      const fullTest = selectedLatbTests.find(f => f.labTestsId === test.labTestsId);
+      const fullTest = selectedLatbTests.find(f => f.labTestsId === String(test.labTestsId).trim());
       return {
         ...test,
+        labTestsId: String(test.labTestsId).trim(),
         rate: fullTest?.rate ?? null, // fallback to null if not found
         isOutside: fullTest?.isOutside ?? false
       };
     });
-    const totalAmount = selectedLatbTests.reduce((sum, test) => sum + test.rate, 0)
+    const totalAmount = selectedLatbTests.reduce((sum, test) => sum + toNumber(test.rate), 0);
     const item = {
       patientLabTestsId,
       tests : mergedTests,
-      patientId: patientId.toString(),
+      patientId: String(patientId),
       dateTime: formatDate(new Date().toISOString()),
       totalAmount: totalAmount,
       balanceAmount: totalAmount,
@@ -226,11 +248,10 @@ module.exports.assignLabTestToPatient = async (event) => {
       Item: item,
     }).promise();
     return sendResponse(201, { message: "Tests Assigned", data: item });
-
-  } else {
-    return sendResponse(400, { message: "Tests Assigning failed", error: "No tests found" });
+  } catch (error) {
+    console.error('Error assigning lab tests to patient:', error);
+    return sendResponse(500, { message: 'Error assigning lab tests', error: error.message });
   }
-
 };
 
 module.exports.confirmPatientLabTests = async (event) => {
@@ -261,13 +282,6 @@ module.exports.confirmPatientLabTests = async (event) => {
   }
 
   const labTests = labRecord.tests || [];
-  const requestItems = {
-    RequestItems: {
-      [LABTESTS_TABLE]: {
-        Keys: labTests.map((test) => ({ labTestsId: test.labTestsId, testName: test.testName }))
-      }
-    }
-  };
 
   const totalAmount = Math.floor(toNumber(labRecord.totalAmount));
   const existingPaidRate = Math.floor(toNumber(labRecord.paidRate));
@@ -280,10 +294,9 @@ module.exports.confirmPatientLabTests = async (event) => {
   const alreadyBilled = !!labRecord.invoiceId;
 
   console.log(`${totalAmount} : ${paidAmount} : ${discountAmount}: ${balanceAmount}`);
-  const labTestResult = await dynamo.batchGet(requestItems).promise();
+  const selectedLatbTests = await fetchLabTestsByIds(labTests);
 
-  if (labTestResult?.Responses[LABTESTS_TABLE] && labTestResult?.Responses[LABTESTS_TABLE].length > 0) {
-    const selectedLatbTests = labTestResult.Responses[LABTESTS_TABLE];
+  if (selectedLatbTests.length > 0) {
     const now = formatDate(new Date().toISOString());
 
     // Confirmed lab tests are billed on the same invoice as procedures/medicines.
@@ -526,7 +539,9 @@ module.exports.updateLabTestResult = async (event) => {
 
   }
 
-  return sendResponse(200, {message: "Result", data: updateStatus });
+  // Reagent bottles and other lab supplies are recorded explicitly via
+  // POST /labtest-consumption before the first result update for each test.
+  return sendResponse(200, { message: "Result", data: updateStatus });
 };
 
 module.exports.getPatientLabTests = async (event) => {
@@ -541,7 +556,19 @@ module.exports.getPatientLabTests = async (event) => {
     }
   };
 
-  const patientTestsData = await dynamo.query(querParams).promise();
+  let patientTestsData;
+  try {
+    patientTestsData = await dynamo.query(querParams).promise();
+  } catch (err) {
+    // Fallback for deployments where the patientId-index GSI has not been created yet.
+    if (err?.code !== 'ValidationException') throw err;
+    const scan = await dynamo.scan({
+      TableName: PATIENT_LABTESTS_TABLE,
+      FilterExpression: 'patientId = :patientId',
+      ExpressionAttributeValues: { ':patientId': String(patientId) },
+    }).promise();
+    patientTestsData = { Items: scan.Items || [] };
+  }
 
   // const resultCheckParams = {
   //   TableName: LABTEST_RESULTS_TABLE,
@@ -577,7 +604,8 @@ module.exports.getPatientLabTests = async (event) => {
             ...test,
             ...(matchingResult ? {
               resultParams: matchingResult.resultParams,
-              status: matchingResult.status
+              status: matchingResult.status,
+              consumption: matchingResult.consumption
             } : {})
           };
         });
@@ -643,13 +671,14 @@ module.exports.getLabTestDetails = async (event) => {
             ...test,
             ...(matchingResult ? {
               resultParams: matchingResult.resultParams,
-              status: matchingResult.status
+              status: matchingResult.status,
+              consumption: matchingResult.consumption
             } : {})
           };
         });
 
         return {
-          labTestResultsId: labResultData.Items?.[0].labTestResultsId,
+          labTestResultsId: labResultData.Items?.[0]?.labTestResultsId,
           ...item,
           tests: mergedTests
         };
@@ -768,21 +797,10 @@ module.exports.updatePatientLabTests = async (event) => {
       return sendResponse(400, { message: "Cannot update completed tests" });
     }
 
-    const requestItems = {
-      RequestItems: {
-        [LABTESTS_TABLE]: {
-          Keys: newTests.map(test => ({ labTestsId: test.labTestsId, testName: test.testName }))
-        }
-      }
-    };
-    // Keys: labTests.map((test) => ({ labTestsId: test.labTestsId, testName: test.testName }))
-    const labTestResult = await dynamo.batchGet(requestItems).promise();
-    
-    if (!labTestResult?.Responses[LABTESTS_TABLE] || labTestResult.Responses[LABTESTS_TABLE].length === 0) {
+    const selectedLabTests = await fetchLabTestsByIds(newTests);
+    if (selectedLabTests.length === 0) {
       return sendResponse(400, { message: "Some tests not found" });
     }
-
-    const selectedLabTests = labTestResult.Responses[LABTESTS_TABLE];
     
     // Filter out tests that already exist
     const existingTestIds = patientLabTest.tests.map(t => t.labTestsId);

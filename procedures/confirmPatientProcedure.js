@@ -40,6 +40,7 @@ exports.handler = async (event) => {
 
     // Update status and confirmationDateTime
     const confirmationDateTime = formatDate(new Date().toISOString());
+    const confirmedBy = event?.requestContext?.authorizer?.lambda?.username || event?.requestContext?.authorizer?.username || 'system';
     await docClient.update({
       TableName: TABLE,
       Key: { patientProcedureId },
@@ -204,6 +205,7 @@ exports.handler = async (event) => {
       body: JSON.stringify({
         message: 'Confirmed',
         confirmationDateTime,
+        confirmedBy,
         totalAmount,
         invoiceId,
         stockUpdates,

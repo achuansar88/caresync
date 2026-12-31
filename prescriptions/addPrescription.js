@@ -18,7 +18,8 @@ module.exports.handler = async (event) => {
       daysPrescribed,
       additionalInfo, 
       dosage,
-      prescribedBy,
+      prescribedBy: actor,
+      prescribedByRole: actorRole,
       prescribedDate
     } = body;
 

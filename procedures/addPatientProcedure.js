@@ -21,6 +21,7 @@ exports.handler = async (event) => {
     }
     const patientProcedureId = uuidv4();
     const status = 0; // Not confirmed
+    const createdBy = event?.requestContext?.authorizer?.lambda?.username || event?.requestContext?.authorizer?.username || body.createdBy || '';
     const item = {
       patientProcedureId,
       patientId: patientId.toString(),
@@ -29,6 +30,7 @@ exports.handler = async (event) => {
       requirements,
       status,
       additionalInfo,
+      createdBy,
       createdAt: formatDate(new Date().toISOString()),
     };
     await docClient.put({ TableName: TABLE, Item: item }).promise();

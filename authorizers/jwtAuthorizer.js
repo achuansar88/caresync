@@ -10,12 +10,41 @@ const routeRoleAccess = {
   '/labtests-patients-list': ['admin', 'doctors', 'technician', 'staff'],
   '/patient-labtests': ['admin', 'doctors', 'staff'],
   '/labtest-results': ['admin', 'doctors', 'technician', 'staff'],
+  '/labtest-consumption': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
   '/patient-confirmLabtests': ['admin', 'doctors', 'staff'],
   '/update-patient-labtests': ['admin', 'doctors', 'staff'],
   '/prescriptions': ['admin', 'doctors'],
   '/prescriptions/{prescriptionId}': ['admin', 'doctors'],
   '/deleteReviewObservation': ['admin', 'doctors'],
   '/dashboard': ['admin', 'doctors'],
+  '/users': ['admin'],
+  '/users/{userId}': ['admin'],
+  '/attendance': ['admin'],
+  '/salary': ['admin'],
+  // Leaves: all authenticated roles can apply/list/withdraw own; admin can manage all
+  '/leaves': ['admin','doctors','staff','pharmacist','labtech','technician','patient'],
+  '/leaves/mark': ['admin'],
+  '/leaves/{leaveId}/withdraw': ['admin','doctors','staff','pharmacist','labtech','technician','patient'],
+  '/leaves/{leaveId}/approve': ['admin'],
+  '/leaves/{leaveId}/reject': ['admin'],
+  // Temporary staff (no Cognito) - admin only
+  '/staff': ['admin'],
+  '/staff/{staffId}': ['admin'],
+  // Payroll - admin only
+  '/payroll': ['admin'],
+  '/payroll/increment': ['admin'],
+  '/payroll/increments': ['admin'],
+  '/payroll/incentive': ['admin'],
+  '/payroll/incentives': ['admin'],
+  '/payroll/incentive/{incentiveId}': ['admin'],
+  // Laboratory supplies & reagent bottle tracking
+  '/lab-supplies': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
+  '/lab-supplies/{supplyId}': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
+  '/lab-supplies/{supplyId}/stocks': ['admin', 'doctors'],
+  '/lab-supplies/{supplyId}/stocks/{stockId}': ['admin', 'doctors'],
+  '/lab-supplies/{supplyId}/open': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
+  '/lab-supplies/{supplyId}/finish': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
+  '/lab-supplies/{supplyId}/usage': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
   // Add more paths and their allowed roles here
 };
 

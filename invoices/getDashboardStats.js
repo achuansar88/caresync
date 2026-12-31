@@ -1,6 +1,6 @@
 const { dynamodb } = require('../utils/db');
 const { success, error } = require('../utils/responses');
-const { buildDashboardRevenue } = require('./revenueUtils');
+const { buildDashboardRevenue, parseStoredDate } = require('./revenueUtils');
 
 const TABLE_INVOICE = process.env.INVOICE_TABLE || `${process.env.stage}InvoiceTable`;
 const TABLE_PATIENTS = process.env.PATIENTS_TABLE || `${process.env.stage}Patients`;
@@ -26,43 +26,6 @@ const scanAllItems = async (params) => {
   } while (lastEvaluatedKey);
 
   return items;
-};
-
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // 5 hours 30 minutes in milliseconds
-
-const parseStoredDate = (value) => {
-  if (!value || typeof value !== 'string') {
-    return null;
-  }
-
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  // Date-only format: YYYY-MM-DD (e.g., 2026-04-15) - treat as IST day start
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const [year, month, day] = trimmed.split('-').map(Number);
-    // Create a date at midnight IST (00:00 IST = 18:30 previous day UTC)
-    return new Date(Date.UTC(year, month - 1, day, 18, 30, 0));
-  }
-  
-  // DateTime format YYYY-MM-DDTHH:mm:ss - this is formatDate() output, stored in IST
-  // We need to parse it as IST time and convert to UTC for comparison
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
-    const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/);
-    if (match) {
-      const [, year, month, day, hour, minute, second] = match.map(Number);
-      // Create date treating the components as IST
-      const istDate = new Date(year, month - 1, day, hour, minute, second);
-      // Convert IST to UTC by subtracting the offset
-      return new Date(istDate.getTime() - IST_OFFSET_MS);
-    }
-  }
-
-  // Format with explicit timezone: use as-is
-  const date = new Date(trimmed);
-  return Number.isNaN(date.getTime()) ? null : date;
 };
 
 const getNowInIst = () => {
@@ -110,6 +73,7 @@ const createPeriodStats = (range) => ({
   cashRevenue: 0,
   onlineRevenue: 0,
   cardRevenue: 0,
+  notPaidRevenue: 0,
   patientVisits: 0,
   numberOfPatients: 0,
   newPatients: 0,
@@ -124,7 +88,9 @@ const createLabStats = (range) => ({
   revenue: 0,
   patientsCount: 0,
   testsCount: 0,
-  _patientIds: new Set()
+  _patientIds: new Set(),
+  _invoiceLabItems: 0,
+  _unbilledLabTests: 0
 });
 
 module.exports.handler = async () => {
@@ -155,6 +121,12 @@ module.exports.handler = async () => {
     ]);
 
     const ranges = getPeriodRanges();
+    const billedLabTestIds = new Set();
+    invoices.forEach((invoice) => {
+      (Array.isArray(invoice?.labTests) ? invoice.labTests : []).forEach((item) => {
+        if (item?.patientLabTestsId) billedLabTestIds.add(String(item.patientLabTestsId));
+      });
+    });
     const stats = {
       daily: createPeriodStats(ranges.daily),
       weekly: createPeriodStats(ranges.weekly),
@@ -182,12 +154,15 @@ module.exports.handler = async () => {
       const onlinePayment = Number(invoice.onlinePaymentAmount) || 0;
       const cardPayment = Number(invoice.cardPaymentAmount) || 0;
 
+      const invoiceLabItems = Array.isArray(invoice.labTests) ? invoice.labTests.length : 0;
+
       for (const [period, range] of Object.entries(ranges)) {
         if (isInRange(createdDate, range)) {
           stats[period].revenue += totalAmount;
           stats[period].cashRevenue += cashPayment;
           stats[period].onlineRevenue += onlinePayment;
           stats[period].cardRevenue += cardPayment;
+          labStats[period]._invoiceLabItems += invoiceLabItems;
         }
       }
     }
@@ -221,20 +196,26 @@ module.exports.handler = async () => {
       }
     }
 
-    // Process lab tests for revenue and patient counts
+    // Process lab tests for patient counts and unbilled lab payments.
+    // Billed lab tests are counted from invoice line items above so the lab
+    // figures reconcile with invoice revenue.
     for (const labTest of labTests) {
       const testDate = parseStoredDate(labTest.dateTime);
       if (!testDate) {
         continue;
       }
 
+      const isBilled = !!labTest.invoiceId
+        || billedLabTestIds.has(String(labTest.patientLabTestsId));
       const paidAmount = Number(labTest.paidRate) || 0;
       const testsCount = Array.isArray(labTest.tests) ? labTest.tests.length : 0;
 
       for (const [period, range] of Object.entries(ranges)) {
         if (isInRange(testDate, range)) {
-          labStats[period].revenue += paidAmount;
-          labStats[period].testsCount += testsCount;
+          if (!isBilled) {
+            labStats[period].revenue += paidAmount;
+            labStats[period]._unbilledLabTests += testsCount;
+          }
           if (labTest.patientId) {
             labStats[period]._patientIds.add(String(labTest.patientId));
           }
@@ -250,7 +231,10 @@ module.exports.handler = async () => {
 
     for (const period of Object.keys(labStats)) {
       labStats[period].patientsCount = labStats[period]._patientIds.size;
+      labStats[period].testsCount = labStats[period]._invoiceLabItems + labStats[period]._unbilledLabTests;
       delete labStats[period]._patientIds;
+      delete labStats[period]._invoiceLabItems;
+      delete labStats[period]._unbilledLabTests;
     }
 
     // Category breakdown, previous-period comparisons and trend buckets. These
@@ -258,6 +242,15 @@ module.exports.handler = async () => {
     const revenueAnalytics = buildDashboardRevenue({ invoices, labTests });
     ['daily', 'weekly', 'monthly'].forEach((period) => {
       Object.assign(stats[period], revenueAnalytics.periods[period]);
+      // Keep `revenue` and `totalRevenue` identical so every card/chart uses the
+      // same invoice-derived total (including any unbilled lab payments).
+      stats[period].revenue = revenueAnalytics.periods[period].totalRevenue;
+      // Lab revenue must come from the same invoice line items as the invoice
+      // totals (plus any unbilled lab payments), not from labTests.paidRate.
+      labStats[period].revenue = revenueAnalytics.periods[period].labRevenue;
+      // Unpaid invoices and the remaining balance on partially paid invoices
+      // are both counted as not paid so daily collections reconcile with total.
+      stats[period].notPaidRevenue = revenueAnalytics.periods[period].balanceAmount;
     });
 
     return success({

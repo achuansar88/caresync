@@ -21,7 +21,8 @@ const PROCEDURE_GSI = "procedures-index";
 exports.handler = async (event) => {
   const message = "Procedure added successfully"
   try {
-    let { procedures, details, rate, isDelete, requirements  } = JSON.parse(event.body);
+    const body = JSON.parse(event.body);
+    let { procedures, details, rate, isDelete, requirements  } = body;
     const querParams = {
       TableName: PROCEDURES_TABLE,
       IndexName: PROCEDURE_GSI, // Querying the GSI
@@ -48,7 +49,8 @@ exports.handler = async (event) => {
         rate,
         requirements,
         isDelete,
-        "createdBy": "",
+        "createdBy": event?.requestContext?.authorizer?.lambda?.username || event?.requestContext?.authorizer?.username || body.createdBy || "",
+        "createdByRole": event?.requestContext?.authorizer?.lambda?.role || event?.requestContext?.authorizer?.role || "",
         "createdDateTime":   formatDate(new Date().toISOString()),
         "lastUpdatedTime":   formatDate(new Date().toISOString())
       },
