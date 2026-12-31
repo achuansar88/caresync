@@ -37,6 +37,17 @@ const routeRoleAccess = {
   '/payroll/incentive': ['admin'],
   '/payroll/incentives': ['admin'],
   '/payroll/incentive/{incentiveId}': ['admin'],
+  '/payroll/release': ['admin'],
+  '/payroll/payments': ['admin'],
+  '/payroll/payment/{paymentId}': ['admin'],
+  // Expenses / bills / salary dues
+  '/expenses': ['admin', 'doctors', 'staff', 'pharmacist', 'labtech', 'technician'],
+  '/expenses/salary-generate': ['admin'],
+  '/expenses/partners': ['admin', 'doctors', 'staff', 'pharmacist', 'labtech', 'technician'],
+  '/expenses/partners/summary': ['admin'],
+  '/expenses/partners/{partnerId}': ['admin', 'doctors', 'staff', 'pharmacist', 'labtech', 'technician'],
+  '/expenses/{expenseId}': ['admin', 'doctors', 'staff', 'pharmacist', 'labtech', 'technician'],
+  '/expenses/{expenseId}/settle': ['admin', 'doctors', 'staff', 'pharmacist', 'labtech', 'technician'],
   // Laboratory supplies & reagent bottle tracking
   '/lab-supplies': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
   '/lab-supplies/{supplyId}': ['admin', 'doctors', 'technician', 'labtech', 'staff'],
@@ -103,8 +114,11 @@ module.exports.handler = async (event) => {
         ],
       },
       context: {
-        role: userRole,
-        username: decoded['cognito:username'],
+        role: userRole || '',
+        username: decoded['cognito:username'] || decoded.email || decoded.sub || '',
+        userId: decoded.sub || '',
+        name: decoded.name || decoded['cognito:username'] || '',
+        email: decoded.email || '',
       },
     };
   } catch (err) {

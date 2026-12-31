@@ -8,10 +8,36 @@ const STAFF_TABLE = process.env.STAFF_TABLE;
 const LEAVES_TABLE = process.env.LEAVES_TABLE;
 const SALARY_INCREMENTS_TABLE = process.env.SALARY_INCREMENTS_TABLE;
 const SALARY_INCENTIVES_TABLE = process.env.SALARY_INCENTIVES_TABLE;
+const SALARY_PAYMENTS_TABLE = process.env.SALARY_PAYMENTS_TABLE || `${process.env.stage || 'dev'}SalaryPaymentsTable`;
+const EXPENSES_TABLE = process.env.EXPENSES_TABLE || `${process.env.stage || 'dev'}ExpensesTable`;
 
 const getAuth = (event) => {
   const a = event?.requestContext?.authorizer?.lambda || event?.requestContext?.authorizer || {};
-  return { username: a.username || 'system', role: (a.role || '').toLowerCase() };
+  return {
+    username: a.username || 'system',
+    role: (a.role || '').toLowerCase(),
+    userId: a.userId || a.sub || '',
+    name: a.name || a.username || 'Admin',
+  };
+};
+
+const getPayments = async (personId, month) => {
+  if (!SALARY_PAYMENTS_TABLE || !personId) return [];
+  try {
+    const params = {
+      TableName: SALARY_PAYMENTS_TABLE,
+      IndexName: 'personId-index',
+      KeyConditionExpression: month ? 'personId = :pid AND #m = :month' : 'personId = :pid',
+      ExpressionAttributeValues: month ? { ':pid': personId, ':month': month } : { ':pid': personId },
+    };
+    if (month) params.ExpressionAttributeNames = { '#m': 'month' };
+    const items = await listAll(params);
+    items.sort((a, b) => String(b.date || b.releasedAt || '').localeCompare(String(a.date || a.releasedAt || '')));
+    return items;
+  } catch (err) {
+    console.error('getPayments failed:', err.message);
+    return [];
+  }
 };
 
 const daysInMonth = (month) => { const [y,m] = month.split('-').map(Number); return new Date(y,m,0).getDate(); };
@@ -150,6 +176,45 @@ const computePayroll = async (person, month) => {
   const leaveDeduction = perDay * effectiveUnpaidUnits;
   const netSalary = Math.max(0, proratedBase - leaveDeduction + totalIncentives);
 
+  const monthEndDate = `${month}-${String(calDays).padStart(2, '0')}`;
+  const rawPayments = await getPayments(person.id, month);
+  const payments = rawPayments.map((p) => {
+    const payDate = String(p.date || '').slice(0, 10);
+    const isBeforeMonthEnd = !!payDate && payDate < monthEndDate;
+    return {
+      paymentId: p.paymentId,
+      personId: p.personId,
+      userType: p.userType || person.userType || 'cognito',
+      personName: p.personName || person.name,
+      month: p.month || month,
+      date: payDate,
+      amount: Number(p.amount || 0),
+      paymentType: p.paymentType || (isBeforeMonthEnd ? 'advance' : 'final'),
+      isBeforeMonthEnd,
+      status: p.status || 'unpaid',
+      expenseId: p.expenseId || '',
+      notes: p.notes || '',
+      releasedBy: p.releasedBy || '',
+      releasedAt: p.releasedAt || '',
+      paidAt: p.paidAt || null,
+      paidByAdminName: p.paidByAdminName || '',
+    };
+  });
+
+  const paidSalary = payments
+    .filter((p) => p.status === 'paid')
+    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+  const releasedUnpaidSalary = payments
+    .filter((p) => p.status !== 'paid')
+    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+  const totalReleased = paidSalary + releasedUnpaidSalary;
+  const remainingSalary = Math.max(0, netSalary - totalReleased);
+  const unpaidBalance = Math.max(0, netSalary - paidSalary);
+  const advancePayments = payments.filter((p) => p.isBeforeMonthEnd || p.paymentType === 'advance');
+  const advancePaidAmount = advancePayments
+    .filter((p) => p.status === 'paid')
+    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
   return {
     month,
     personId: person.id,
@@ -161,7 +226,7 @@ const computePayroll = async (person, month) => {
     activeDays,
     prorated,
     activeFrom: from || `${month}-01`,
-    activeTo: to || `${month}-${String(calDays).padStart(2,'0')}`,
+    activeTo: to || monthEndDate,
     perDay: Number(perDay.toFixed(2)),
     proratedBase: Number(proratedBase.toFixed(2)),
     paidLeaveUnits,
@@ -170,6 +235,14 @@ const computePayroll = async (person, month) => {
     incentives: incentives.map(i=>({ incentiveId:i.incentiveId, amount:Number(i.amount||0), reason:i.reason||'', date:i.date||i.createdDateTime||'', createdBy:i.createdBy||'' })),
     totalIncentives: Number(totalIncentives.toFixed(2)),
     netSalary: Number(netSalary.toFixed(2)),
+    paidSalary: Number(paidSalary.toFixed(2)),
+    releasedUnpaidSalary: Number(releasedUnpaidSalary.toFixed(2)),
+    totalReleased: Number(totalReleased.toFixed(2)),
+    remainingSalary: Number(remainingSalary.toFixed(2)),
+    unpaidBalance: Number(unpaidBalance.toFixed(2)),
+    hasAdvancePayments: advancePayments.length > 0,
+    advancePaidAmount: Number(advancePaidAmount.toFixed(2)),
+    payments,
     leaveDetails,
     increments: increments.map(i=>({ incrementId:i.incrementId, previousSalary:Number(i.previousSalary||0), newSalary:Number(i.newSalary||0), effectiveFrom:i.effectiveFrom, reason:i.reason||'', createdBy:i.createdBy||'' })),
   };
@@ -337,5 +410,245 @@ module.exports.updateIncentive = async (event) => {
   } catch (err) {
     console.error('updateIncentive error:', err);
     return sendResponse(500, { message: err.message || 'Failed to update incentive' });
+  }
+};
+
+// POST /payroll/release - release salary (full remaining or mid-month advance) and create unpaid expense
+module.exports.releaseSalary = async (event) => {
+  try {
+    const auth = getAuth(event);
+    const body = typeof event.body === 'string' ? JSON.parse(event.body) : (event.body || {});
+    const { userId, staffId, month, amount, date, notes = '', paymentType: reqType } = body;
+    if ((!userId && !staffId) || !month || !/^\d{4}-\d{2}$/.test(String(month))) {
+      return sendResponse(400, { message: 'userId or staffId, and month (YYYY-MM) are required' });
+    }
+
+    const person = await getPerson({ userId, staffId });
+    if (!person) return sendResponse(404, { message: 'Person not found' });
+
+    const currentPayroll = await computePayroll(person, month);
+    const releaseAmount = amount !== undefined && amount !== null && amount !== ''
+      ? Number(amount)
+      : Number(currentPayroll.remainingSalary);
+
+    if (!Number.isFinite(releaseAmount) || releaseAmount <= 0) {
+      return sendResponse(400, { message: 'Release amount must be greater than 0 (no remaining salary to release)' });
+    }
+
+    const now = formatDate(new Date().toISOString());
+    const releaseDate = date ? String(date).slice(0, 10) : now.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) {
+      return sendResponse(400, { message: 'date must be YYYY-MM-DD' });
+    }
+
+    const calDays = daysInMonth(month);
+    const monthEndDate = `${month}-${String(calDays).padStart(2, '0')}`;
+    const isBeforeMonthEnd = releaseDate < monthEndDate;
+    const isPartial = releaseAmount < currentPayroll.remainingSalary;
+    const paymentType = reqType === 'advance' || reqType === 'final'
+      ? reqType
+      : (isBeforeMonthEnd || isPartial ? 'advance' : 'final');
+
+    const paymentId = uuidv4();
+    const expenseId = uuidv4();
+    const isTemp = (person.userType || 'cognito') === 'temporary';
+
+    const title = paymentType === 'advance'
+      ? `Advance Salary - ${person.name} (${month})`
+      : `Salary - ${person.name} (${month})`;
+
+    const description = paymentType === 'advance'
+      ? `Advance / mid-month salary released on ${releaseDate} for ${month}${notes ? ` - ${notes}` : ''}`
+      : `Salary released on ${releaseDate} for ${month}${notes ? ` - ${notes}` : ''}`;
+
+    const expenseItem = {
+      expenseId,
+      date: releaseDate,
+      month: releaseDate.slice(0, 7),
+      category: 'salary',
+      title,
+      description,
+      amount: Number(releaseAmount.toFixed(2)),
+      status: 'unpaid',
+      approvalStatus: 'approved',
+      paidBy: null,
+      userPaid: false,
+      adminPaid: false,
+      settledByUser: false,
+      completed: false,
+      completedAt: null,
+      paidAt: null,
+      paidByAdminName: '',
+      paidByAdminId: '',
+      payeeType: 'staff',
+      payeeId: person.id,
+      payeeName: person.name || '',
+      vendorId: '',
+      partnerId: '',
+      patientName: '',
+      patientId: '',
+      outsideLabTestName: '',
+      billReference: `PAY-${paymentId.slice(0, 8).toUpperCase()}`,
+      notes: String(notes || '').trim(),
+      salaryMonth: month,
+      salaryUserId: isTemp ? '' : person.id,
+      salaryStaffId: isTemp ? person.id : '',
+      salaryPaymentId: paymentId,
+      salaryPaymentType: paymentType,
+      createdBy: auth.username,
+      createdByUserId: auth.userId || '',
+      createdByName: auth.name || auth.username || 'Admin',
+      createdByRole: auth.role || 'admin',
+      createdDateTime: now,
+      lastUpdatedDateTime: now,
+      lastUpdatedBy: auth.username,
+    };
+
+    const paymentItem = {
+      paymentId,
+      personId: person.id,
+      userType: person.userType || 'cognito',
+      personName: person.name || '',
+      month,
+      date: releaseDate,
+      amount: Number(releaseAmount.toFixed(2)),
+      paymentType,
+      isBeforeMonthEnd,
+      status: 'unpaid',
+      expenseId,
+      notes: String(notes || '').trim(),
+      releasedBy: auth.name || auth.username || 'Admin',
+      releasedAt: now,
+      paidAt: null,
+      paidByAdminName: '',
+      paidByAdminId: '',
+      createdDateTime: now,
+      lastUpdatedDateTime: now,
+    };
+
+    // Create unpaid expense first, then linked salary payment
+    await dynamoDb.put({ TableName: EXPENSES_TABLE, Item: expenseItem }).promise();
+    await dynamoDb.put({ TableName: SALARY_PAYMENTS_TABLE, Item: paymentItem }).promise();
+
+    const updatedPayroll = await computePayroll(person, month);
+    return sendResponse(201, {
+      message: `${paymentType === 'advance' ? 'Advance salary' : 'Salary'} released and added to Expenses as unpaid`,
+      data: { payment: paymentItem, expense: expenseItem, payroll: updatedPayroll },
+    });
+  } catch (err) {
+    console.error('releaseSalary error:', err);
+    return sendResponse(500, { message: err.message || 'Failed to release salary' });
+  }
+};
+
+// GET /payroll/payments?userId=&staffId=&month=
+module.exports.listPayments = async (event) => {
+  try {
+    const qs = event.queryStringParameters || {};
+    const personId = qs.userId || qs.staffId;
+    const { month } = qs;
+    if (!personId) return sendResponse(400, { message: 'userId or staffId is required' });
+    const items = await getPayments(personId, month || undefined);
+    return sendResponse(200, { data: items });
+  } catch (err) {
+    console.error('listPayments error:', err);
+    return sendResponse(500, { message: err.message || 'Failed to list salary payments' });
+  }
+};
+
+// PUT /payroll/payment/{paymentId}
+module.exports.updatePayment = async (event) => {
+  try {
+    const auth = getAuth(event);
+    const paymentId = event.pathParameters?.paymentId;
+    if (!paymentId) return sendResponse(400, { message: 'paymentId is required' });
+    const body = typeof event.body === 'string' ? JSON.parse(event.body) : (event.body || {});
+
+    const existingRes = await dynamoDb.get({ TableName: SALARY_PAYMENTS_TABLE, Key: { paymentId } }).promise();
+    const existing = existingRes.Item;
+    if (!existing) return sendResponse(404, { message: 'Salary payment not found' });
+    if (existing.status === 'paid') {
+      return sendResponse(400, { message: 'Paid salary payment cannot be edited' });
+    }
+
+    const now = formatDate(new Date().toISOString());
+    const amount = body.amount !== undefined ? Number(body.amount) : Number(existing.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return sendResponse(400, { message: 'Amount must be greater than 0' });
+    }
+    const date = body.date ? String(body.date).slice(0, 10) : existing.date;
+    const notes = body.notes !== undefined ? String(body.notes).trim() : (existing.notes || '');
+    const monthEndDate = `${existing.month}-${String(daysInMonth(existing.month)).padStart(2, '0')}`;
+    const isBeforeMonthEnd = date < monthEndDate;
+
+    const updated = {
+      ...existing,
+      amount: Number(amount.toFixed(2)),
+      date,
+      isBeforeMonthEnd,
+      notes,
+      lastUpdatedDateTime: now,
+    };
+
+    await dynamoDb.put({ TableName: SALARY_PAYMENTS_TABLE, Item: updated }).promise();
+
+    // Sync linked expense if still unpaid/not completed
+    if (existing.expenseId) {
+      try {
+        const expRes = await dynamoDb.get({ TableName: EXPENSES_TABLE, Key: { expenseId: existing.expenseId } }).promise();
+        const exp = expRes.Item;
+        if (exp && !(exp.status === 'paid' && exp.paidBy === 'clinic')) {
+          await dynamoDb.put({
+            TableName: EXPENSES_TABLE,
+            Item: {
+              ...exp,
+              amount: Number(amount.toFixed(2)),
+              date,
+              month: date.slice(0, 7),
+              notes,
+              lastUpdatedDateTime: now,
+              lastUpdatedBy: auth.username,
+            },
+          }).promise();
+        }
+      } catch (syncErr) {
+        console.error('Failed to sync updated salary expense:', syncErr.message);
+      }
+    }
+
+    return sendResponse(200, { message: 'Salary payment updated', data: updated });
+  } catch (err) {
+    console.error('updatePayment error:', err);
+    return sendResponse(500, { message: err.message || 'Failed to update salary payment' });
+  }
+};
+
+// DELETE /payroll/payment/{paymentId}
+module.exports.deletePayment = async (event) => {
+  try {
+    const paymentId = event.pathParameters?.paymentId;
+    if (!paymentId) return sendResponse(400, { message: 'paymentId is required' });
+
+    const existingRes = await dynamoDb.get({ TableName: SALARY_PAYMENTS_TABLE, Key: { paymentId } }).promise();
+    const existing = existingRes.Item;
+    if (!existing) return sendResponse(404, { message: 'Salary payment not found' });
+    if (existing.status === 'paid') {
+      return sendResponse(400, { message: 'Paid salary payment cannot be deleted' });
+    }
+
+    await dynamoDb.delete({ TableName: SALARY_PAYMENTS_TABLE, Key: { paymentId } }).promise();
+
+    if (existing.expenseId) {
+      try {
+        await dynamoDb.delete({ TableName: EXPENSES_TABLE, Key: { expenseId: existing.expenseId } }).promise();
+      } catch (delErr) {
+        console.error('Failed to delete linked salary expense:', delErr.message);
+      }
+    }
+
+    return sendResponse(200, { message: 'Salary payment deleted' });
+  } catch (err) {
+    console.error('deletePayment error:', err);
+    return sendResponse(500, { message: err.message || 'Failed to delete salary payment' });
   }
 };
